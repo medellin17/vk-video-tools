@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+#
+# vk-dl — скачать видео VK, используя залогиненный браузер (через browse) и yt-dlp.
+#
+# Живучесть за счёт того, что поток берётся не из страницы (где VK режет MSE и
+# меняет плеер), а из внутреннего API VK `al_video.php?act=show` под сессией
+# браузера. Это работает и для публичных видео (без ключа), и для видео из
+# переписки/приватных (с ключом доступа вида video<oid>_<id>/<access_key>).
+#
+# Зависимости: browse (подключён к браузеру), yt-dlp, python3.
+#
+set -euo pipefail
+
+PROG="$(basename "$0")"
+OUTDIR="${VKDL_OUTDIR:-$HOME/Downloads}"
+FORMAT="${VKDL_FORMAT:-bv*+ba/b}"
+BROWSER="${VKDL_BROWSER:-}"
+URL=""
+KEEP_TAB=0
+VERBOSE=0
+
+usage() {
+  cat <<EOF
+$PROG — скачать видео VK через залогиненный браузер (browse) и yt-dlp.
+
+Использование:
+  $PROG [опции] <ссылка>
+
+Ссылка может быть:
+  https://vkvideo.ru/video<oid>_<id>
+  https://vk.com/video<oid>_<id>          (oid бывает отрицательным — видео сообщества)
+  https://vk.ru/video<oid>_<id>
+  https://vk.com/video_ext.php?oid=<oid>&id=<id>&hash=<key>
+  https://vk.ru/im/...z=video<oid>_<id>/<access_key>   # вложение из переписки
+
+Опции:
+  -o, --output-dir <dir>   куда сохранять (по умолчанию ~/Downloads)
+  -f, --format <sel>       селектор формата yt-dlp (по умолчанию "bv*+ba/b")
+  -b, --browser <id|name>  какой браузер browse использовать (по умолчанию первый)
+  -k, --keep-tab           не закрывать служебную вкладку
+  -v, --verbose            печатать отладочные сообщения
+  -h, --help               эта справка
+
+Переменные окружения: VKDL_OUTDIR, VKDL_FORMAT, VKDL_BROWSER
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+log() { [ "$VERBOSE" = 1 ] && echo "[vk-dl] $*" >&2 || true; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output-dir) OUTDIR="${2:?--output-dir требует значение}"; shift 2 ;;
+    -f|--format)     FORMAT="${2:?--format требует значение}"; shift 2 ;;
+    -b|--browser)    BROWSER="${2:?--browser требует значение}"; shift 2 ;;
+    -k|--keep-tab)   KEEP_TAB=1; shift ;;
+    -v|--verbose)    VERBOSE=1; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    --)              shift; break ;;
+    -*)              die "неизвестная опция: $1 (см. --help)" ;;
+    *)               URL="$1"; shift ;;
+  esac
+done
+[ -n "$URL" ] || { usage; exit 2; }
+
+for dep in browse yt-dlp python3; do
+  command -v "$dep" >/dev/null 2>&1 || die "не найден '$dep' в PATH"
+done
+
+# --- разбор ссылки: id видео и, если есть, ключ доступа ---
+# Ссылки из переписки содержат ключ через закодированный слэш (%2F) — декодируем.
+URL_DECODED="$(printf '%s' "$URL" | python3 -c 'import sys, urllib.parse as u; print(u.unquote(sys.stdin.read().strip()))')"
+
+VIDEO_ID="$(printf '%s' "$URL_DECODED" | grep -oE 'video-?[0-9]+_[0-9]+' | head -1 | sed 's/^video//' || true)"
+if [ -z "$VIDEO_ID" ]; then
+  VIDEO_ID="$(printf '%s' "$URL_DECODED" | python3 -c '
+import sys, urllib.parse as u
+q = u.parse_qs(u.urlparse(sys.stdin.read().strip()).query)
+oid, vid = q.get("oid", [""])[0], q.get("id", [""])[0]
+print(f"{oid}_{vid}" if oid and vid else "")
+')"
+fi
+[ -n "$VIDEO_ID" ] || die "не распознал id видео в ссылке: $URL"
+
+ACCESS_KEY="$(printf '%s' "$URL_DECODED" | grep -oE 'video-?[0-9]+_[0-9]+/[A-Za-z0-9_-]+' | head -1 | sed 's#.*/##' || true)"
+if [ -z "$ACCESS_KEY" ]; then
+  ACCESS_KEY="$(printf '%s' "$URL_DECODED" | grep -oE '[?&](hash|access_key)=[A-Za-z0-9_-]+' | head -1 | sed -E 's/^[?&][a-z_]+=//' || true)"
+fi
+log "video=$VIDEO_ID access_key=${ACCESS_KEY:-<нет>}"
+
+# --- browse должен быть подключён к браузеру ---
+if ! browse status --json 2>/dev/null | python3 -c 'import sys,json; sys.exit(0 if json.load(sys.stdin).get("connected") else 1)'; then
+  die "browse не подключён к браузеру. Открой браузер с расширением browse и повтори."
+fi
+
+# --- открыть вкладку на странице видео (даёт сессию нужного origin) ---
+OPEN_JSON="$(python3 - "$VIDEO_ID" "$BROWSER" <<'PY'
+import json, sys
+d = {"action": "new", "url": "https://vk.ru/video" + sys.argv[1], "keepOpen": True}
+if sys.argv[2]:
+    d["browser"] = sys.argv[2]
+print(json.dumps(d))
+PY
+)"
+TAB="$(browse tabs --json "$OPEN_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("tab",""))')"
+[ -n "$TAB" ] || die "не удалось открыть вкладку на странице видео"
+
+cleanup() {
+  [ "$KEEP_TAB" = 1 ] || browse tabs --json \
+    "$(python3 -c 'import json,sys; print(json.dumps({"action":"close","tab":int(sys.argv[1])}))' "$TAB")" \
+    >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+sleep 1
+
+# --- запросить подписанные ссылки на поток через внутренний API VK ---
+EXPR="$(python3 - "$VIDEO_ID" "$ACCESS_KEY" <<'PY'
+import json, sys
+video, key = sys.argv[1], sys.argv[2]
+print(r'''(async () => {
+  const video = %s;
+  const key = %s;
+  const origin = location.origin;
+  try {
+    const q = new URLSearchParams({ act: 'show', al: '1', video });
+    if (key) q.set('list', key);
+    const resp = await fetch(origin + '/al_video.php?act=show', {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+      body: q.toString()
+    });
+    if (!resp.ok) return { error: 'al_video.php HTTP ' + resp.status, origin };
+    const data = await resp.json().catch(() => null);
+    const strings = [];
+    (function walk(v){ if (typeof v === 'string') strings.push(v); else if (v && typeof v === 'object') { for (const k in v) walk(v[k]); } })(data);
+    const re = /https?:\/\/[^\s"'<>]+?\.(?:m3u8|mpd|mp4)(?:[^\s"'<>]*)/gi;
+    const set = new Set();
+    for (const s of strings) { const m = s.match(re); if (m) m.forEach(u => set.add(u)); }
+    return { origin, urls: [...set] };
+  } catch (e) { return { error: String(e), origin }; }
+})()''' % (json.dumps(video), json.dumps(key)))
+PY
+)"
+
+RESULT="$(browse eval --tab "$TAB" --expression "$EXPR")"
+log "api result: $RESULT"
+
+STREAM_URL="$(printf '%s' "$RESULT" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); sys.exit(0)
+if d.get("error"):
+    sys.stderr.write("[vk-dl] API: %s\n" % d["error"])
+us = d.get("urls", [])
+def pick(pred):
+    return next((u for u in us if pred(u)), None)
+head = lambda u: u.lower().split("?")[0]
+u = pick(lambda s: head(s).endswith(".mpd")) or pick(lambda s: head(s).endswith(".m3u8")) or pick(lambda s: head(s).endswith(".mp4"))
+print(u or "")
+')"
+
+if [ -z "$STREAM_URL" ]; then
+  die "не нашёл поток. Вероятно, у аккаунта нет доступа к этому видео. Ответ API: $RESULT"
+fi
+log "stream: $STREAM_URL"
+
+# --- скачать ---
+mkdir -p "$OUTDIR"
+SAFE_ID="${VIDEO_ID//-/_}"
+OUT_TPL="$OUTDIR/vkvideo_${SAFE_ID}.%(ext)s"
+
+echo "[vk-dl] У видео $VIDEO_ID найден поток, качаю в $OUTDIR"
+YTDLP_OPTS=()
+[ -t 1 ] || YTDLP_OPTS+=(--no-progress)
+yt-dlp -f "$FORMAT" --merge-output-format mp4 "${YTDLP_OPTS[@]}" -o "$OUT_TPL" "$STREAM_URL"
+
+FINAL="$(ls -1 "$OUTDIR/vkvideo_${SAFE_ID}".* 2>/dev/null | grep -vE '\.(part|ytdl)$' | head -1 || true)"
+[ -n "$FINAL" ] && echo "[vk-dl] Готово: $FINAL"
